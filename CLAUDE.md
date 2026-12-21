@@ -98,7 +98,7 @@ The token is matched against every approved org's `API_KEY_<ORG_UPPERCASE>` env 
 
 Each entry's `slug` becomes the `repo` key in `id_registry(org, repo)`, so the same paper slug resubmitted returns its existing stable `PX:YYMM.NNNNN` ID. Per-paper errors are returned per-entry (`status: "error"`) without failing the whole request.
 
-Implementation: [`browse/routes/api_papers.py`](browse/routes/api_papers.py). The webhook path and API path both flow through [`browse/services/ingest.py::ingest_one`](browse/services/ingest.py), which owns PDF upload, TeX source storage, citation re-ingest, and version bumping. Only the API path passes a source.
+Implementation: [`browse/routes/api_papers.py`](browse/routes/api_papers.py). The webhook path and API path both flow through [`browse/services/ingest.py::ingest_one`](browse/services/ingest.py), which owns PDF upload, TeX source storage, citation re-ingest, and version bumping. Only the API path passes a source. `ingest_one` stores the PDF of a new version before it writes the version. If PDF bytes were passed, a destination is configured (local dir or bucket) and the PDF could not be stored, it raises `PdfStorageError` and writes no `papers` row (the PX ID assigned to the paper is kept): the API path answers that entry with `status: "error"` (`ingest failed: pdf could not be stored`), the webhook answers 500 and the scrape loop counts the repo as failed. The paper keeps its current version, and the next submission creates the new one under the same PX ID. A version is created with an empty `pdf_url` only when no PDF bytes were passed (`--no-pdf`, or a PDF that could not be fetched on the Pages path) or when no destination is configured.
 
 ### Pages
 

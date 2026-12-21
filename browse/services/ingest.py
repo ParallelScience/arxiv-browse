@@ -177,6 +177,12 @@ def _store_object(
     return ""
 
 
+class PdfStorageError(Exception):
+    """The PDF of a new paper version could not be stored in a configured
+    destination. Raised by :func:`ingest_one` before it writes anything for
+    the version; only the PX ID assigned to the paper is kept."""
+
+
 def _store_pdf(
     pdf_data: bytes,
     px_id: str,
@@ -185,7 +191,8 @@ def _store_pdf(
     gcs_bucket: str | None = None,
 ) -> str:
     """Persist PDF bytes to local disk and/or GCS. Returns a public URL, or
-    an empty string if neither destination is configured."""
+    an empty string if neither destination is configured or nothing could be
+    stored."""
     return _store_object(
         pdf_data, f"{px_id}v{version}.pdf", "application/pdf",
         local_dir=local_dir, gcs_bucket=gcs_bucket,
@@ -412,6 +419,16 @@ def ingest_one(
     content itself is unchanged — so a bib-only push refreshes the citation
     graph.
 
+    The PDF of a new version is stored before the version is written to the
+    database. If ``pdf_data`` was passed, ``local_pdf_dir`` or ``gcs_bucket``
+    is set and the PDF could not be stored, :class:`PdfStorageError` is raised
+    and no ``papers`` row is written: the paper keeps its current version, or
+    does not exist yet, and the next call with the same arguments creates the
+    version.
+    The PX ID assigned to ``(org, slug)`` is kept and reused by that call.
+    Without ``pdf_data``, or with neither destination set, the version is
+    created with an empty ``pdf_url``.
+
     ``src_data`` is the paper's TeX source and ``src_format`` its format as
     returned by :func:`classify_source` (classified here when left empty).
     It is stored for the version reported in the result: the new version of
@@ -460,22 +477,32 @@ def ingest_one(
 
     if existing:
         new_version = existing["version"] + 1
-        conn.execute(
-            "UPDATE papers SET is_current = 0 WHERE px_id = ? AND version = ?",
-            (px_id, existing["version"]),
-        )
         action = "updated"
     else:
         new_version = 1
         action = "new"
 
+    # The PDF is stored before the version is written. A version whose PDF could
+    # not be stored is not created: its pdf_url would stay empty, because a
+    # resubmission with unchanged content stores no PDF, and it could never
+    # be given a source, because a source is attached to an existing version
+    # only after a comparison with the stored PDF. Nothing has been written
+    # for the version at this point, so the previous version stays current
+    # and the same submission can be sent again.
     pdf_gcs_url = ""
     if pdf_data:
         pdf_gcs_url = _store_pdf(
             pdf_data, px_id, new_version,
             local_dir=local_pdf_dir, gcs_bucket=gcs_bucket,
         )
+        if not pdf_gcs_url and (local_pdf_dir or gcs_bucket):
+            raise PdfStorageError("pdf could not be stored")
 
+    if existing:
+        conn.execute(
+            "UPDATE papers SET is_current = 0 WHERE px_id = ? AND version = ?",
+            (px_id, existing["version"]),
+        )
     conn.execute(
         "INSERT INTO papers "
         "(px_id, version, title, author, date, abstract, "

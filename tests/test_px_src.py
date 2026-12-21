@@ -10,7 +10,9 @@ real abstract-page template renders.
 from __future__ import annotations
 
 import base64
+import contextlib
 import hashlib
+import hmac
 import io
 import json
 import sqlite3
@@ -25,8 +27,12 @@ from flask import Flask
 from browse.routes import api_papers
 from browse.routes.api_papers import blueprint as api_bp
 from browse.routes.ui import blueprint as ui_bp
+from browse.routes.webhook import blueprint as webhook_bp
+from browse.services import citations
 from browse.services import database as db_service
 from browse.services import ingest
+from browse.services import scraper
+from browse.services.id_registry import get_id_for_repo
 from browse.services.ingest import classify_source, ingest_one
 
 
@@ -846,6 +852,354 @@ def test_ingest_one_classifies_a_source_passed_without_format(app, tmp_path):
         assert formats == {tex["px_id"]: "tex", gz["px_id"]: "tar.gz"}
     assert (tmp_path / "pdfs" / f"{tex['px_id']}v1.tex").read_bytes() == TEX_A
     assert not (tmp_path / "pdfs" / f"{bad['px_id']}v1.tex").exists()
+
+
+# ---------------------------------------------------------------------------
+# A PDF that cannot be stored
+# ---------------------------------------------------------------------------
+
+PDF_NOT_STORED = "ingest failed: pdf could not be stored"
+REVISED = "A revised abstract after review."
+
+
+@contextlib.contextmanager
+def _pdf_uploads_fail(monkeypatch, only: str | None = None):
+    """Inside the block the bucket of ``_use_fake_bucket`` refuses PDF
+    uploads: all of them, or the object named *only*."""
+    real_upload = _FakeBlob.upload_from_string
+
+    def upload(self, data, content_type=None):
+        name = self._key[1]
+        if name.endswith(".pdf") and only in (None, name):
+            raise RuntimeError("503 Service Unavailable")
+        real_upload(self, data, content_type)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(_FakeBlob, "upload_from_string", upload)
+        yield
+
+
+def _count_db_uploads(monkeypatch) -> list:
+    calls: list = []
+    monkeypatch.setattr(db_service, "sync_to_gcs", lambda: calls.append(1) or True)
+    return calls
+
+
+def _registered_id(app, slug: str) -> str | None:
+    with app.app_context():
+        return get_id_for_repo(db_service.get_db(), ORG, slug)
+
+
+def _versions(conn, px_id: str) -> list[tuple]:
+    """``(version, is_current, pdf_url)`` of every version of a paper."""
+    rows = conn.execute(
+        "SELECT version, is_current, pdf_url FROM papers "
+        "WHERE px_id = ? ORDER BY version", (px_id,),
+    ).fetchall()
+    return [tuple(r) for r in rows]
+
+
+def _paper_versions(app, px_id: str) -> list[tuple]:
+    with app.app_context():
+        return _versions(db_service.get_db(), px_id)
+
+
+def _bucket_url(name: str) -> str:
+    return f"https://storage.googleapis.com/test-bucket/{name}"
+
+
+def test_new_paper_whose_pdf_is_not_stored_is_an_error_and_can_be_resubmitted(
+    app, client, monkeypatch,
+):
+    objects = _use_fake_bucket(app, monkeypatch)
+    db_uploads = _count_db_uploads(monkeypatch)
+
+    with _pdf_uploads_fail(monkeypatch):
+        resp = _post_json(client, {"papers": [_paper(src=_b64(TEX_A))]})
+    assert resp.status_code == 200
+    data = resp.get_json()
+    assert data["summary"] == {"total": 1, "ok": 0, "failed": 1}
+    assert data["results"] == [
+        {"slug": "tex-paper", "status": "error", "error": PDF_NOT_STORED},
+    ]
+
+    # The PX ID is assigned; there is no version, no source and no object.
+    px_id = _registered_id(app, "tex-paper")
+    assert px_id
+    with app.app_context():
+        conn = db_service.get_db()
+        assert conn.execute("SELECT count(*) FROM papers").fetchone()[0] == 0
+        assert conn.execute("SELECT count(*) FROM paper_sources").fetchone()[0] == 0
+    assert objects == {}
+    assert db_uploads == []
+
+    retry = _submit(client, src=_b64(TEX_A))
+    assert retry["status"] == "ok"
+    assert retry["px_id"] == px_id
+    assert (retry["action"], retry["version"], retry["src"]) == ("new", 1, "stored")
+    assert _paper_versions(app, px_id) == [(1, 1, _bucket_url(f"{px_id}v1.pdf"))]
+    assert client.get(f"/pdf/{px_id}").data == PDF
+    assert client.get(f"/src/{px_id}").data == TEX_A
+    assert db_uploads == [1]
+
+
+def test_update_whose_pdf_is_not_stored_leaves_the_current_version(
+    app, client, monkeypatch,
+):
+    objects = _use_fake_bucket(app, monkeypatch)
+    px_id = _submit(client, src=_b64(TEX_A))["px_id"]
+    v1 = (1, 1, _bucket_url(f"{px_id}v1.pdf"))
+    v1_objects = {
+        ("test-bucket", f"{px_id}v1.pdf"), ("test-bucket", f"{px_id}v1.tex"),
+    }
+    revision = dict(abstract=REVISED, pdf=_b64(PDF_OTHER), src=_b64(TEX_B))
+
+    with _pdf_uploads_fail(monkeypatch):
+        failed = _submit(client, **revision)
+    assert failed == {"slug": "tex-paper", "status": "error", "error": PDF_NOT_STORED}
+
+    # Version 1 is still the current one and nothing was stored for version 2.
+    assert _paper_versions(app, px_id) == [v1]
+    assert [r["version"] for r in _source_rows(app, px_id)] == [1]
+    assert set(objects) == v1_objects
+    assert client.get(f"/abs/{px_id}").status_code == 200
+    assert client.get(f"/pdf/{px_id}").data == PDF
+    assert client.get(f"/src/{px_id}").data == TEX_A
+    assert client.get(f"/src/{px_id}v2").status_code == 404
+
+    retry = _submit(client, **revision)
+    assert retry["px_id"] == px_id
+    assert (retry["action"], retry["version"], retry["src"]) == ("updated", 2, "stored")
+    assert _paper_versions(app, px_id) == [
+        (1, 0, v1[2]), (2, 1, _bucket_url(f"{px_id}v2.pdf")),
+    ]
+    assert client.get(f"/pdf/{px_id}").data == PDF_OTHER
+    assert client.get(f"/pdf/{px_id}v1").data == PDF
+    assert client.get(f"/src/{px_id}").data == TEX_B
+
+
+def test_entry_whose_pdf_is_not_stored_does_not_affect_the_next_entry(
+    app, client, monkeypatch,
+):
+    """The second entry commits on the connection the first one failed on;
+    the first paper keeps its earlier version as the current one."""
+    _use_fake_bucket(app, monkeypatch)
+    one = _submit(client, slug="one", title="Paper one")["px_id"]
+
+    body = {"papers": [
+        _paper(slug="one", title="Paper one", abstract=REVISED),
+        _paper(slug="two", title="Paper two", src=_b64(TEX_A)),
+    ]}
+    with _pdf_uploads_fail(monkeypatch, only=f"{one}v2.pdf"):
+        data = _post_json(client, body).get_json()
+    assert data["summary"] == {"total": 2, "ok": 1, "failed": 1}
+    assert data["results"][0] == {
+        "slug": "one", "status": "error", "error": PDF_NOT_STORED,
+    }
+    assert data["results"][1]["status"] == "ok"
+    assert data["results"][1]["action"] == "new"
+    assert data["results"][1]["src"] == "stored"
+
+    assert _paper_versions(app, one) == [(1, 1, _bucket_url(f"{one}v1.pdf"))]
+    assert client.get(f"/abs/{one}").status_code == 200
+
+    data = _post_json(client, body).get_json()
+    assert data["summary"] == {"total": 2, "ok": 2, "failed": 0}
+    assert [(r["action"], r["version"]) for r in data["results"]] == [
+        ("updated", 2), ("unchanged", 1),
+    ]
+    assert [v[:2] for v in _paper_versions(app, one)] == [(1, 0), (2, 1)]
+
+
+def test_pdf_that_the_local_dir_cannot_take_is_an_error(app, client, tmp_path):
+    """Without a bucket the local dir is the only destination."""
+    (tmp_path / "a-file").write_bytes(b"")
+    app.config["PDF_LOCAL_DIR"] = str(tmp_path / "a-file" / "pdfs")
+
+    failed = _submit(client, src=_b64(TEX_A))
+    assert failed == {"slug": "tex-paper", "status": "error", "error": PDF_NOT_STORED}
+    px_id = _registered_id(app, "tex-paper")
+    assert _paper_versions(app, px_id) == []
+    assert _source_rows(app, px_id) == []
+
+    app.config["PDF_LOCAL_DIR"] = str(tmp_path / "pdfs")
+    retry = _submit(client, src=_b64(TEX_A))
+    assert retry["px_id"] == px_id
+    assert (retry["action"], retry["version"], retry["src"]) == ("new", 1, "stored")
+    assert (tmp_path / "pdfs" / f"{px_id}v1.pdf").read_bytes() == PDF
+
+
+def test_without_a_storage_destination_versions_are_created_without_pdf(app, client):
+    """With neither a local dir nor a bucket nothing can be stored; that is
+    not a failure."""
+    app.config["GCS_BUCKET"] = ""
+    app.config["PDF_LOCAL_DIR"] = ""
+
+    first = _submit(client)
+    assert (first["status"], first["action"], first["version"]) == ("ok", "new", 1)
+    second = _submit(client, abstract=REVISED)
+    assert (second["status"], second["action"], second["version"]) == ("ok", "updated", 2)
+    assert _paper_versions(app, first["px_id"]) == [(1, 0, ""), (2, 1, "")]
+
+
+def _scraped_meta(repo: str) -> dict:
+    """What ``scraper.scrape_single_repo`` returns for a Pages site."""
+    return {
+        "repo": repo,
+        "title": f"A paper from {repo}",
+        "author": "A",
+        "date": "2025-08-29",
+        "abstract": "An abstract.",
+        "primary_category": "astro-ph.CO",
+        "secondary_categories": [],
+        "pages_url": f"https://example.github.io/{repo}/",
+        "github_url": f"https://github.com/example/{repo}",
+        "pdf_source_url": f"https://example.github.io/{repo}/paper.pdf",
+    }
+
+
+@pytest.fixture
+def pages(monkeypatch) -> list[str]:
+    """The Pages path without network: every repo has the PDF ``PDF`` and no
+    ``.bib``. Returns the list of the PDF URLs that were fetched."""
+    fetched: list[str] = []
+
+    def fake_fetch(url, timeout=30, max_bytes=None):
+        fetched.append(url)
+        return PDF
+
+    monkeypatch.setattr(ingest, "fetch_bytes", fake_fetch)
+    monkeypatch.setattr(citations, "fetch_bib_file", lambda org, repo: None)
+    return fetched
+
+
+def test_pages_path_without_pdf_bytes_creates_the_version(app, tmp_path, monkeypatch, pages):
+    """No PDF bytes reach ingest_one with ``skip_pdf`` or when the PDF could
+    not be fetched. The version is created with an empty pdf_url even though
+    a destination is configured."""
+    local = str(tmp_path / "pdfs")
+    conn = db_service.get_db_standalone()
+    try:
+        skipped, version, action = scraper.upsert_paper(
+            conn, _scraped_meta("skipped"), ORG,
+            local_pdf_dir=local, gcs_bucket=None, skip_pdf=True,
+        )
+        assert (version, action) == (1, "new")
+        assert pages == []
+        assert _versions(conn, skipped) == [(1, 1, "")]
+
+        monkeypatch.setattr(ingest, "fetch_bytes", lambda url, **kwargs: None)
+        unfetched, version, action = scraper.upsert_paper(
+            conn, _scraped_meta("unfetched"), ORG,
+            local_pdf_dir=local, gcs_bucket=None,
+        )
+        assert (version, action) == (1, "new")
+        assert _versions(conn, unfetched) == [(1, 1, "")]
+    finally:
+        conn.close()
+    assert not (tmp_path / "pdfs").exists()
+
+
+def test_pages_path_raises_when_the_pdf_is_not_stored(app, monkeypatch, pages):
+    objects = _use_fake_bucket(app, monkeypatch)
+    meta = _scraped_meta("pages-paper")
+    conn = db_service.get_db_standalone()
+    try:
+        with _pdf_uploads_fail(monkeypatch):
+            with pytest.raises(ingest.PdfStorageError, match="pdf could not be stored"):
+                scraper.upsert_paper(
+                    conn, meta, ORG, local_pdf_dir=None, gcs_bucket="test-bucket",
+                )
+        # Nothing is pending on the connection and no version exists.
+        assert not conn.in_transaction
+        px_id = get_id_for_repo(conn, ORG, "pages-paper")
+        assert px_id
+        assert _versions(conn, px_id) == []
+        assert objects == {}
+
+        assert scraper.upsert_paper(
+            conn, meta, ORG, local_pdf_dir=None, gcs_bucket="test-bucket",
+        ) == (px_id, 1, "new")
+        assert _versions(conn, px_id) == [(1, 1, _bucket_url(f"{px_id}v1.pdf"))]
+    finally:
+        conn.close()
+
+
+def test_scrape_loop_goes_on_after_a_pdf_that_is_not_stored(app, monkeypatch, pages):
+    """scrape_all_repos uses one connection for all repos. A repo whose PDF is
+    not stored counts as failed, the repos after it are ingested, and the
+    next run creates the version."""
+    objects = _use_fake_bucket(app, monkeypatch)
+    metas = {repo: _scraped_meta(repo) for repo in ("first", "second")}
+    monkeypatch.setattr(scraper, "list_repos", lambda org: list(metas))
+    monkeypatch.setattr(scraper, "scrape_single_repo", lambda org, repo: metas[repo])
+    conn = db_service.get_db_standalone()
+
+    def scrape() -> dict:
+        return scraper.scrape_all_repos(
+            conn, orgs=ORG, local_pdf_dir=None, gcs_bucket="test-bucket",
+        )
+
+    try:
+        assert scrape() == {"new": 2, "updated": 0, "unchanged": 0, "failed": 0}
+        first = get_id_for_repo(conn, ORG, "first")
+        second = get_id_for_repo(conn, ORG, "second")
+
+        for meta in metas.values():
+            meta["abstract"] = REVISED
+        with _pdf_uploads_fail(monkeypatch, only=f"{first}v2.pdf"):
+            assert scrape() == {"new": 0, "updated": 1, "unchanged": 0, "failed": 1}
+        assert not conn.in_transaction
+        assert [v[:2] for v in _versions(conn, first)] == [(1, 1)]
+        assert [v[:2] for v in _versions(conn, second)] == [(1, 0), (2, 1)]
+        assert ("test-bucket", f"{first}v2.pdf") not in objects
+
+        assert scrape() == {"new": 0, "updated": 1, "unchanged": 1, "failed": 0}
+        assert _versions(conn, first) == [
+            (1, 0, _bucket_url(f"{first}v1.pdf")),
+            (2, 1, _bucket_url(f"{first}v2.pdf")),
+        ]
+    finally:
+        conn.close()
+
+
+def test_webhook_delivery_fails_when_the_pdf_is_not_stored(app, client, monkeypatch, pages):
+    """The webhook does not catch the exception: the delivery is answered 500,
+    nothing is written and the database is not uploaded. The same delivery
+    sent again creates the version."""
+    app.register_blueprint(webhook_bp)
+    monkeypatch.setenv("WEBHOOK_SECRET_ASTROPILOT_AI", "hook-secret")
+    monkeypatch.setattr(scraper, "scrape_single_repo", lambda org, repo: _scraped_meta(repo))
+    objects = _use_fake_bucket(app, monkeypatch)
+    db_uploads = _count_db_uploads(monkeypatch)
+
+    body = json.dumps({
+        "build": {"status": "built"},
+        "repository": {"name": "pages-paper"},
+        "organization": {"login": ORG},
+    }).encode()
+    signature = hmac.new(b"hook-secret", body, hashlib.sha256).hexdigest()
+
+    def deliver():
+        return client.post("/webhook/github", data=body, headers={
+            "Content-Type": "application/json",
+            "X-GitHub-Event": "page_build",
+            "X-Hub-Signature-256": f"sha256={signature}",
+        })
+
+    with _pdf_uploads_fail(monkeypatch):
+        assert deliver().status_code == 500
+    px_id = _registered_id(app, "pages-paper")
+    assert px_id
+    assert _paper_versions(app, px_id) == []
+    assert objects == {}
+    assert db_uploads == []
+
+    again = deliver()
+    assert again.status_code == 200
+    assert again.get_json() == {"px_id": px_id, "version": 1, "action": "new"}
+    assert _paper_versions(app, px_id) == [(1, 1, _bucket_url(f"{px_id}v1.pdf"))]
+    assert db_uploads == [1]
 
 
 # ---------------------------------------------------------------------------

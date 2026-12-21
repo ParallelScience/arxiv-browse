@@ -203,6 +203,8 @@ A source that is empty, larger than 20 MiB, in neither format, or that could not
 
 Per-paper errors do **not** fail the whole request. Partial success is the norm for bulk submissions — inspect each entry's `status`.
 
+An entry with `"error": "ingest failed: pdf could not be stored"` means the server had the PDF but could not write it to its storage. Nothing was published for that entry: a new paper does not exist yet, and an updated paper keeps its previous version as the current one. Resubmit the same entry; it gets the same PX ID.
+
 Every `ok` entry has a `src` field that reports what happened to the TeX source:
 
 | `src` | Meaning |
@@ -320,12 +322,14 @@ Version history is visible on the abstract page.
 - Inspect webhook deliveries on your org: `gh api orgs/YOUR-ORG/hooks/<hook-id>/deliveries`
 - A `403` from `papers.parallelscience.org/webhook/github` means your org isn't in `APPROVED_ORGS` or the webhook secret is wrong
 - A `204` with body `no paper metadata` means the HTML didn't parse (missing `<h1>`, no `<p>` in `<div class="abstract">`, etc.)
+- A `500` is a failure on the server while it ingested the paper; when the PDF could not be stored, no version is created. If the paper or its new version does not appear, redeliver the event from the webhook's delivery list, or push again
 
 **API returns 401**
 - Missing `Authorization: Bearer pxak_…` header, or the token doesn't match any approved org's `API_KEY_<ORG>` env var. Double-check the token — no leading/trailing whitespace.
 
 **API returns 200 but some entries are `status: error`**
 - Read the per-entry `error` field. Most common: missing required field, or the `pdf.url` 404'd. Fix and resubmit — idempotent.
+- `ingest failed: pdf could not be stored` is a failure of the server's storage, not of the entry. No version was created, with or without a `src`. Resubmit the entry unchanged.
 
 **API returns `status: ok` with `src: "rejected: …"`**
 - The paper was published without its TeX source. Fix what the reason names (the file has to be UTF-8 TeX or a `.tar.gz`, at most 20 MiB, and reachable if given as a URL) and resubmit the same entry with the same PDF file: the source is then attached to the existing version. A reason of `pdf differs from the stored version` means the PDF in the resubmission is not the one stored for that version; send the original PDF, or change the paper's content so that a new version is created with the new PDF and its source.
