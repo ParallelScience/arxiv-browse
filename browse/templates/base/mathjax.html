@@ -1,0 +1,9 @@
+{#- MathJax for titles and abstracts: only elements with class "mathjax" are typeset. Papers sent through the
+    API carry their formulas as TeX between $...$ (arXiv's convention); \(...\) is read too, and \$ is a dollar. -#}
+<script>
+  window.MathJax = {
+    tex: {inlineMath: [['$', '$'], ['\\(', '\\)']], displayMath: [['$$', '$$'], ['\\[', '\\]']], processEscapes: true},
+    options: {ignoreHtmlClass: '.*', processHtmlClass: 'mathjax'}
+  };
+</script>
+<script defer id="MathJax-script" src="https://cdn.jsdelivr.net/npm/mathjax@3.2.2/es5/tex-chtml.js"></script>

@@ -3,11 +3,7 @@
 
 {% block title %}{{list_ctx_name}} {{list_month_name}} {{list_year}}{% endblock %}
 
-{% block head %}
-  {{super()-}}
-  <script src="{{ url_for('static', filename='js/mathjaxToggle.min.js') }}" type="text/javascript"></script>
-  <script type="text/javascript" language="javascript">mathjaxToggle();</script>
-{% endblock head %}
+{#- MathJax comes from base.html (base/mathjax.html); arXiv's toggle loaded a second copy from static.arxiv.org. -#}
 
 {% block header_h1 %}
 <div class="header-breadcrumbs">
