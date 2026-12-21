@@ -44,11 +44,16 @@ gunicorn --bind :8080 --workers 5 --threads 10 --preload "browse.factory:create_
 
 ### Database (SQLite)
 
-Papers are stored in a SQLite database (`papers.db`) with three tables:
+Papers are stored in a SQLite database (`papers.db`) with seven tables; the four that hold papers are:
 
 - **`id_registry`** — Append-only mapping of `repo → px_id`. Once a repo gets an ID, it keeps it forever.
 - **`id_sequence`** — Tracks the next available number per YYMM, so ID assignment is O(1).
 - **`papers`** — Stores every version of every paper. `is_current = 1` marks the latest. Queries default to current versions.
+- **`paper_sources`** — One row per paper version that has a stored TeX source: `(px_id, version)` → `format` (`tex` or `tar.gz`), `object_url`, `sha256`, `size_bytes`. A separate table rather than columns on `papers`, because other services (the read API, the review service) query `papers` in `papers.db`.
+
+The other three are `citations` (the references of each paper, from its `.bib`), `external_citations` and `external_scraper_state` (citations of PX papers found in arXiv papers, and the progress of the scraper that finds them).
+
+The schema version is `PRAGMA user_version` (`CURRENT_SCHEMA_VERSION` in `database.py`, currently 3). `_apply_schema` runs on every startup and creates missing tables, so an older `papers.db` downloaded from GCS is upgraded in the instance's `/tmp` copy; the GCS object is upgraded by the next `sync_to_gcs`, that is the first write after the deploy.
 
 Content hashing (SHA-256 of title + author + abstract + categories) prevents spurious version bumps when a page is rebuilt without content changes.
 
@@ -62,6 +67,7 @@ When a paper's content changes (title, author, abstract, or categories), a new v
 - Old version's `is_current` is set to 0
 - New version is inserted with `version + 1`
 - Old PDFs are preserved (`2604.00001v1.pdf`, `2604.00001v2.pdf`)
+- A TeX source belongs to one version (`2604.00001v1.tex` or `2604.00001v1.tar.gz`); a version has one if a source was sent when it was created, or later while it is still the current version, in a submission with unchanged content and the same PDF. A superseded version can no longer be given one
 - The abstract page shows full submission history with links to each version
 
 ### GitHub Webhook
@@ -85,12 +91,14 @@ Authorization: Bearer pxak_<64 hex>
 
 The token is matched against every approved org's `API_KEY_<ORG_UPPERCASE>` env var (same hyphen-to-underscore mapping as the webhook secrets; org is derived from whichever key matches, never user-supplied). Two content types are supported:
 
-- `application/json` — each `pdf`/`bib` is `{"url": "..."}` (server fetches) or `{"base64": "..."}` (inline).
-- `multipart/form-data` — `manifest` form field holds the JSON; file parts `pdf_<slug>` and `bib_<slug>` carry raw binary.
+- `application/json` — each `pdf`/`bib`/`src` is `{"url": "..."}` (server fetches) or `{"base64": "..."}` (inline).
+- `multipart/form-data` — `manifest` form field holds the JSON; file parts `pdf_<slug>`, `bib_<slug>` and `src_<slug>` carry raw binary.
+
+`pdf` is required; `bib` and `src` are optional. `src` is the paper's TeX source: a single UTF-8 TeX file or a gzip-compressed tar archive, told apart by content (`ingest.classify_source`), at most `SRC_MAX_BYTES` (default 20 MiB). Each ok response row has a `src` field: `stored`, `kept` (the version already had a source), `none`, or `rejected: <reason>`. A rejected source never fails the paper. For an unchanged paper the source is stored only if the current version has none and the submitted PDF has the SHA-256 digest of that version's stored PDF (`rejected: pdf differs from the stored version` otherwise, `rejected: stored pdf could not be compared` if the stored PDF is missing or unreadable): the PDF of an existing version is never replaced, so the source must come with the same PDF. The DB is synced to GCS when a source is stored this way. The manifest field `source_url` is the paper's landing page and has nothing to do with `src`.
 
 Each entry's `slug` becomes the `repo` key in `id_registry(org, repo)`, so the same paper slug resubmitted returns its existing stable `PX:YYMM.NNNNN` ID. Per-paper errors are returned per-entry (`status: "error"`) without failing the whole request.
 
-Implementation: [`browse/routes/api_papers.py`](browse/routes/api_papers.py). The webhook path and API path both flow through [`browse/services/ingest.py::ingest_one`](browse/services/ingest.py), which owns PDF upload, citation re-ingest, and version bumping.
+Implementation: [`browse/routes/api_papers.py`](browse/routes/api_papers.py). The webhook path and API path both flow through [`browse/services/ingest.py::ingest_one`](browse/services/ingest.py), which owns PDF upload, TeX source storage, citation re-ingest, and version bumping. Only the API path passes a source. `ingest_one` stores the PDF of a new version before it writes the version. If PDF bytes were passed, a destination is configured (local dir or bucket) and the PDF could not be stored, it raises `PdfStorageError` and writes no `papers` row (the PX ID assigned to the paper is kept): the API path answers that entry with `status: "error"` (`ingest failed: pdf could not be stored`), the webhook answers 500 and the scrape loop counts the repo as failed. The paper keeps its current version, and the next submission creates the new one under the same PX ID. A version is created with an empty `pdf_url` only when no PDF bytes were passed (`--no-pdf`, or a PDF that could not be fetched on the Pages path) or when no destination is configured.
 
 ### Pages
 
@@ -101,6 +109,9 @@ Implementation: [`browse/routes/api_papers.py`](browse/routes/api_papers.py). Th
 - `/abs/<px_id>v<N>` — Abstract page for a specific version
 - `/pdf/<px_id>` — PDF (current version, served from GCS)
 - `/pdf/<px_id>v<N>` — PDF for a specific version
+- `/src/<px_id>` — TeX source (current version, served from GCS); 404 if that version has none. A `.tex` file is served as `text/plain`, a `.tar.gz` as a download; both with `nosniff` and `Content-Security-Policy: default-src 'none'; sandbox`
+- `/src/<px_id>v<N>` — TeX source for a specific version
+- `/e-print/<px_id>`, `/e-print/<px_id>v<N>` — 301 redirects to `/src/...` (arXiv's URL for the source)
 - `/bibtex/<px_id>` — BibTeX citation (unified key: `PX:YYMM.NNNNN`)
 - `/archive/<archive>` — Archive landing page
 - `/author/<name>` — Papers by a specific author
@@ -111,13 +122,15 @@ Implementation: [`browse/routes/api_papers.py`](browse/routes/api_papers.py). Th
 - **`browse/services/database.py`** — SQLite connection management, GCS sync (download via public URL, upload via google-cloud-storage)
 - **`browse/services/id_registry.py`** — Persistent PX ID assignment, atomic sequence allocation
 - **`browse/services/scraper.py`** — HTML parsing, content hashing, PDF download, upsert logic
-- **`browse/services/papers.py`** — Query layer (get by ID, category, author; version history; BibTeX generation)
-- **`browse/routes/ui.py`** — All user-facing routes (home, list, abs, pdf, bibtex, archive, author)
+- **`browse/services/ingest.py`** — `ingest_one`: version bumping, PDF and TeX source storage (local dir and/or GCS), citation ingest; `fetch_stored_bytes`: reads a stored PDF or source back, for `/pdf`, `/src` and the PDF comparison
+- **`browse/services/papers.py`** — Query layer (get by ID, category, author; version history; stored source lookup; BibTeX generation)
+- **`browse/routes/ui.py`** — All user-facing routes (home, list, abs, pdf, src, bibtex, archive, author)
+- **`browse/routes/api_papers.py`** — `POST /api/v1/papers` bulk submission (pdf, bib and src artifacts)
 - **`browse/routes/webhook.py`** — GitHub webhook endpoint with HMAC validation
 - **`browse/controllers/home_page.py`** — Home page data (dynamic category groups from paper data)
 - **`browse/factory.py`** — Flask app factory (wires up DB, blueprints)
 - **`browse/config.py`** — Configuration (DB path, webhook secret, GCS settings)
-- **`browse/templates/abs/abs.html`** — Abstract page template (version history, BibTeX modal)
+- **`browse/templates/abs/abs.html`** — Abstract page template (version history, PDF and TeX source links, BibTeX modal)
 - **`scripts/scrape_papers.py`** — CLI scraper (uses service modules, writes to SQLite)
 - **`scripts/migrate_json_to_sqlite.py`** — One-time migration from legacy papers.json
 - **`scripts/scrape_and_deploy.sh`** — Daily cron: scrape all repos + deploy if changed
@@ -150,9 +163,10 @@ The DB is stored in GCS and downloaded to `/tmp` on container cold start via the
   `objectViewer` grant is still on the bucket but org-level Public Access
   Prevention (enforced 2026-07-11) overrides it, so anonymous GETs of
   `storage.googleapis.com/...` return 403. Always read via the authenticated
-  `google-cloud-storage` client — both for `papers.db` and for PDFs.
+  `google-cloud-storage` client — for `papers.db`, for PDFs and for TeX sources.
 - **`papers.db`** — The SQLite database (~60KB at 7 papers, grows ~2KB per paper)
 - **`<px_id>v<N>.pdf`** — Versioned PDFs (e.g., `2604.00001v1.pdf`)
+- **`<px_id>v<N>.tex`** / **`<px_id>v<N>.tar.gz`** — TeX source of a version, when one was submitted (recorded in `paper_sources`)
 
 ## Environment Variables & Secrets
 

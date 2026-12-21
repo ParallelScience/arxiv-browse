@@ -12,15 +12,30 @@ org proves both identity and authorization to submit on that org's behalf.
 Two content types are supported, pick whichever fits the submitter:
 
 ``application/json``
-    Body is a manifest object. Each paper's ``pdf`` and ``bib`` fields are
-    objects with either ``{"url": "..."}`` (server fetches) or
+    Body is a manifest object. Each paper's ``pdf``, ``bib`` and ``src``
+    fields are objects with either ``{"url": "..."}`` (server fetches) or
     ``{"base64": "..."}`` (inline bytes, base64-encoded).
 
 ``multipart/form-data``
     A ``manifest`` form field holds the JSON manifest. Additional file
-    parts named ``pdf_<slug>`` and ``bib_<slug>`` carry raw binary. The
-    ``pdf``/``bib`` fields in the manifest can be omitted or set to
-    ``{"multipart": true}`` as a hint.
+    parts named ``pdf_<slug>``, ``bib_<slug>`` and ``src_<slug>`` carry raw
+    binary. The ``pdf``/``bib``/``src`` fields in the manifest can be omitted
+    or set to ``{"multipart": true}`` as a hint.
+
+``src`` is the paper's TeX source and is optional. Two formats are accepted,
+told apart by content and not by file name: a single TeX file (UTF-8 text)
+and a gzip-compressed tar archive. Sources larger than ``SRC_MAX_BYTES``
+(default 20 MiB) are not accepted. Each ok row of the response carries a
+``src`` field: ``"stored"`` (stored for the version in the row), ``"kept"``
+(that version already had a stored source; the one sent was ignored),
+``"none"`` (no source sent) or ``"rejected: <reason>"``. A rejected source
+does not affect the paper, which is ingested as if no source had been sent.
+For a paper whose content is unchanged, a source is stored only if the current
+version has none and the PDF sent with it is the PDF stored for that version:
+the PDF of an existing version is never replaced, so the source must come
+with the same PDF.
+The manifest field ``source_url`` is unrelated: it is the paper's landing
+page.
 
 Per-paper errors do not fail the whole request; the response lists each
 entry's outcome independently and the summary counts ok vs failed.
@@ -33,17 +48,27 @@ import hmac
 import json
 import logging
 import os
+import urllib.parse
 
 from flask import Blueprint, current_app, jsonify, request
 
 from browse.routes.webhook import org_env_key
-from browse.services.ingest import fetch_bytes, ingest_one
+from browse.services.ingest import classify_source, fetch_bytes, ingest_one
 
 blueprint = Blueprint("api_papers", __name__, url_prefix="/api/v1")
 log = logging.getLogger(__name__)
 
 REQUIRED_FIELDS = ("slug", "title", "authors", "date", "primary_category", "abstract")
 TOKEN_PREFIX = "pxak_"
+ARTIFACT_KINDS = ("pdf", "bib", "src")
+SRC_MAX_BYTES_DEFAULT = 20 * 1024 * 1024
+
+# Largest artifact fetched from a ``{"url": ...}`` spec, per kind. Cloud Run
+# refuses request bodies above 32 MiB, so a PDF sent inline or as a multipart
+# part is never larger than that either.
+PDF_URL_MAX_BYTES = 32 * 1024 * 1024
+BIB_URL_MAX_BYTES = 8 * 1024 * 1024
+URL_MAX_BYTES = {"pdf": PDF_URL_MAX_BYTES, "bib": BIB_URL_MAX_BYTES}
 
 
 def api_key_for_org(org: str) -> str:
@@ -71,12 +96,15 @@ def _resolve_artifact(
     slug: str,
     kind: str,
     files_by_slug: dict[str, dict[str, bytes]],
+    max_bytes: int | None = None,
 ) -> bytes | None:
-    """Resolve one artifact (pdf or bib) to raw bytes.
+    """Resolve one artifact (pdf, bib or src) to raw bytes.
 
     Lookup order: multipart upload first (explicit override via raw bytes),
     then ``spec["url"]``, then ``spec["base64"]``. Returns ``None`` if
-    nothing resolved — the caller decides whether that's fatal.
+    nothing resolved — the caller decides whether that's fatal. A URL is
+    fetched only over http or https, and only up to *max_bytes* (default
+    ``URL_MAX_BYTES[kind]``).
     """
     uploaded = files_by_slug.get(kind, {}).get(slug)
     if uploaded is not None:
@@ -84,13 +112,61 @@ def _resolve_artifact(
     if not isinstance(spec, dict):
         return None
     if url := spec.get("url"):
-        return fetch_bytes(url)
+        if max_bytes is None:
+            max_bytes = URL_MAX_BYTES.get(kind)
+        return fetch_bytes(url, max_bytes=max_bytes)
     if b64 := spec.get("base64"):
         try:
             return base64.b64decode(b64, validate=False)
         except Exception:
             return None
     return None
+
+
+def _resolve_source(
+    spec: dict | None,
+    slug: str,
+    files_by_slug: dict[str, dict[str, bytes]],
+) -> tuple[bytes | None, str, str]:
+    """Resolve and check the optional TeX source of one manifest entry.
+
+    Returns ``(data, format, outcome)``. For an accepted source, ``data`` and
+    ``format`` are set and ``outcome`` is empty. Otherwise ``data`` is
+    ``None`` and ``outcome`` is the row's ``src`` value: ``"none"`` when no
+    source was announced, ``"rejected: <reason>"`` when one was announced but
+    could not be resolved, is empty, exceeds ``SRC_MAX_BYTES`` or is in
+    neither accepted format.
+    """
+    announced = bool(spec) or slug in files_by_slug.get("src", {})
+    if not announced:
+        return None, "", "none"
+    max_bytes = current_app.config.get("SRC_MAX_BYTES", SRC_MAX_BYTES_DEFAULT)
+    # A source fetched by URL is read only up to the cap; one above it comes
+    # back unresolved.
+    data = _resolve_artifact(spec, slug, "src", files_by_slug, max_bytes=max_bytes)
+    if data is None:
+        return None, "", "rejected: src could not be resolved"
+    if len(data) > max_bytes:
+        return None, "", f"rejected: source larger than {max_bytes} bytes"
+    src_format, reason = classify_source(data)
+    if not src_format:
+        return None, "", f"rejected: {reason}"
+    return data, src_format, ""
+
+
+def _landing_page_url(value) -> str:
+    """Return the manifest's ``source_url`` if it is an http or https URL.
+
+    The value is rendered as the "Paper Page" link of the abstract page, so
+    any other scheme (``javascript:``, ``data:``) is dropped and the paper is
+    stored without a landing page.
+    """
+    if not isinstance(value, str):
+        return ""
+    value = value.strip()
+    if urllib.parse.urlsplit(value).scheme.lower() not in ("http", "https"):
+        return ""
+    return value
 
 
 def _ingest_entry(
@@ -125,6 +201,10 @@ def _ingest_entry(
     bib_raw = _resolve_artifact(entry.get("bib"), slug, "bib", files_by_slug)
     bib_text = bib_raw.decode("utf-8", errors="replace") if bib_raw else None
 
+    src_data, src_format, src_outcome = _resolve_source(
+        entry.get("src"), slug, files_by_slug,
+    )
+
     secondary = entry.get("secondary_categories") or []
     if not isinstance(secondary, list):
         secondary = []
@@ -142,13 +222,20 @@ def _ingest_entry(
             abstract=entry["abstract"],
             pdf_data=pdf_data,
             bib_text=bib_text,
-            pages_url=entry.get("source_url") or "",
+            pages_url=_landing_page_url(entry.get("source_url")),
             github_url="",
             local_pdf_dir=current_app.config.get("PDF_LOCAL_DIR") or None,
             gcs_bucket=current_app.config.get("GCS_BUCKET", "parallel-arxiv-pdfs") or None,
+            src_data=src_data,
+            src_format=src_format,
         )
     except Exception as exc:
         log.exception("ingest_one failed for %s/%s", org, slug)
+        # The connection is shared by all entries of the request. Without the
+        # rollback, statements this entry left uncommitted (the UPDATE that
+        # clears is_current on a version switch) would be committed by a
+        # later entry, and the paper would be left with no current version.
+        conn.rollback()
         return {"slug": slug, "status": "error", "error": f"ingest failed: {exc}"}
 
     return {
@@ -158,6 +245,7 @@ def _ingest_entry(
         "version": result["version"],
         "action": result["action"],
         "citations_count": result["citations_count"],
+        "src": src_outcome or result.get("src", "none"),
     }
 
 
@@ -174,7 +262,7 @@ def submit_papers():
         return jsonify({"error": "invalid API key"}), 401
 
     content_type = (request.content_type or "").split(";", 1)[0].strip().lower()
-    files_by_slug: dict[str, dict[str, bytes]] = {"pdf": {}, "bib": {}}
+    files_by_slug: dict[str, dict[str, bytes]] = {kind: {} for kind in ARTIFACT_KINDS}
 
     if content_type == "application/json":
         try:
@@ -187,7 +275,7 @@ def submit_papers():
         except Exception as exc:
             return jsonify({"error": f"invalid manifest JSON: {exc}"}), 400
         for field_name, file_storage in request.files.items():
-            for kind in ("pdf", "bib"):
+            for kind in ARTIFACT_KINDS:
                 prefix = f"{kind}_"
                 if field_name.startswith(prefix):
                     slug = field_name[len(prefix):]
@@ -219,7 +307,13 @@ def submit_papers():
         r["status"] == "ok" and r.get("citations_count", 0) > 0
         for r in results
     )
-    if changed or any_citations:
+    # A source attached to an unchanged paper writes a paper_sources row
+    # without changing the action, so it has to trigger the upload itself.
+    src_stored = any(
+        r["status"] == "ok" and r.get("src") == "stored"
+        for r in results
+    )
+    if changed or any_citations or src_stored:
         sync_to_gcs()
 
     return jsonify({

@@ -136,7 +136,7 @@ CREATE TABLE papers (
 
 def test_migration_v0_to_v1_preserves_data(tmp_path: Path, monkeypatch):
     """A legacy single-org DB migrates cleanly: rows survive, org columns
-    default to 'ParallelScience', PX IDs are unchanged, user_version = 1."""
+    default to 'ParallelScience', PX IDs are unchanged, user_version is current."""
     db_path = tmp_path / "legacy.db"
 
     # Build a v0 DB with a few rows, matching the pre-migration shape.
@@ -172,7 +172,7 @@ def test_migration_v0_to_v1_preserves_data(tmp_path: Path, monkeypatch):
 
     try:
         # user_version bumped
-        assert conn.execute("PRAGMA user_version").fetchone()[0] == 1
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == db_service.CURRENT_SCHEMA_VERSION
 
         # id_registry row preserved and backfilled
         reg = conn.execute(
@@ -212,7 +212,7 @@ def test_migration_is_idempotent(tmp_path: Path, monkeypatch):
     db_service.init_standalone(str(db_path))
     conn = db_service.get_db_standalone()
     try:
-        assert conn.execute("PRAGMA user_version").fetchone()[0] == 1
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == db_service.CURRENT_SCHEMA_VERSION
     finally:
         conn.close()
 

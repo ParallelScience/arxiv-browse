@@ -130,6 +130,17 @@ def get_paper_versions(px_id: str) -> list[dict]:
     return [_row_to_dict(r) for r in rows]
 
 
+def get_paper_source(px_id: str, version: int) -> Optional[dict]:
+    """Return the ``paper_sources`` row of one paper version, or None if no
+    TeX source is stored for that version."""
+    db = get_db()
+    row = db.execute(
+        "SELECT * FROM paper_sources WHERE px_id = ? AND version = ?",
+        (px_id, version),
+    ).fetchone()
+    return dict(row) if row else None
+
+
 def paper_to_bibtex(paper: dict) -> str:
     """Generate a BibTeX entry from a paper dict."""
     date = paper.get("date", "")
