@@ -167,7 +167,7 @@ Each artifact field (`pdf`, `bib`, `src`) accepts one of:
 
 | Form | Example | When to use |
 |---|---|---|
-| `{"url": "..."}` | `{"url": "https://example.com/paper.pdf"}` | You already host the file on a public or authenticated-via-URL server. Server fetches it (HTTP GET, 30 s timeout). |
+| `{"url": "..."}` | `{"url": "https://example.com/paper.pdf"}` | You already host the file on a public or authenticated-via-URL server. Server fetches it (HTTP GET, 30 s timeout). Only `http://` and `https://` URLs are fetched; any other scheme leaves the artifact unresolved, and so does a PDF above 32 MiB, a `.bib` above 8 MiB or a source above 20 MiB. |
 | `{"base64": "..."}` | `{"base64": "JVBERi0xLjQK…"}` | No public host — inline the bytes. Increases payload size ~33%. |
 
 For binary uploads at scale, use `multipart/form-data` instead of JSON: put the manifest in a `manifest` form field and attach each paper's artifacts as file parts named `pdf_<slug>`, `bib_<slug>` and `src_<slug>`. An artifact sent as a file part can be left out of the manifest entry or marked with `{"multipart": true}`.
@@ -368,7 +368,7 @@ Version history is visible on the abstract page.
 | `pdf` | object | yes | `{"url": "..."}` or `{"base64": "..."}`. For multipart, omit and use a `pdf_<slug>` file part. |
 | `bib` | object | no | Same shape as `pdf`. |
 | `src` | object | no | TeX source. Same shape as `pdf`; for multipart, a `src_<slug>` file part. A single UTF-8 TeX file or a `.tar.gz` archive, at most 20 MiB. |
-| `source_url` | string | no | Free-form link back to your paper's canonical page; stored verbatim. |
+| `source_url` | string | no | Link back to your paper's canonical page, shown as "Paper Page". Must be an `http://` or `https://` URL; any other value is dropped. |
 
 **Response (`200`)**
 ```

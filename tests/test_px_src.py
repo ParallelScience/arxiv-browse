@@ -229,13 +229,16 @@ def test_json_base64_tex_is_stored_and_served(client):
 def test_json_url_source_is_fetched(client, monkeypatch):
     fetched = []
 
-    def fake_fetch(url, timeout=30):
-        fetched.append(url)
+    def fake_fetch(url, timeout=30, max_bytes=None):
+        fetched.append((url, max_bytes))
         return TEX_A
 
     monkeypatch.setattr(api_papers, "fetch_bytes", fake_fetch)
     result = _submit(client, src={"url": "https://example.org/paper.tex"})
-    assert fetched == ["https://example.org/paper.tex"]
+    # The fetch is bounded by the source cap, not left unbounded.
+    assert fetched == [
+        ("https://example.org/paper.tex", api_papers.SRC_MAX_BYTES_DEFAULT)
+    ]
     assert result["src"] == "stored"
     assert client.get(f"/src/{result['px_id']}").data == TEX_A
 
@@ -344,7 +347,9 @@ def test_empty_source_part_is_rejected(client):
     "not-an-object",
 ])
 def test_unresolvable_source_is_rejected_not_an_error(client, monkeypatch, spec):
-    monkeypatch.setattr(api_papers, "fetch_bytes", lambda url, timeout=30: None)
+    monkeypatch.setattr(
+        api_papers, "fetch_bytes", lambda url, timeout=30, max_bytes=None: None
+    )
     resp = _post_json(client, {"papers": [_paper(src=spec)]})
     data = resp.get_json()
     assert data["summary"] == {"total": 1, "ok": 1, "failed": 0}
