@@ -33,6 +33,7 @@ import hmac
 import json
 import logging
 import os
+import urllib.parse
 
 from flask import Blueprint, current_app, jsonify, request
 
@@ -44,6 +45,13 @@ log = logging.getLogger(__name__)
 
 REQUIRED_FIELDS = ("slug", "title", "authors", "date", "primary_category", "abstract")
 TOKEN_PREFIX = "pxak_"
+
+# Largest artifact fetched from a ``{"url": ...}`` spec, per kind. Cloud Run
+# refuses request bodies above 32 MiB, so a PDF sent inline or as a multipart
+# part is never larger than that either.
+PDF_URL_MAX_BYTES = 32 * 1024 * 1024
+BIB_URL_MAX_BYTES = 8 * 1024 * 1024
+URL_MAX_BYTES = {"pdf": PDF_URL_MAX_BYTES, "bib": BIB_URL_MAX_BYTES}
 
 
 def api_key_for_org(org: str) -> str:
@@ -76,7 +84,8 @@ def _resolve_artifact(
 
     Lookup order: multipart upload first (explicit override via raw bytes),
     then ``spec["url"]``, then ``spec["base64"]``. Returns ``None`` if
-    nothing resolved — the caller decides whether that's fatal.
+    nothing resolved — the caller decides whether that's fatal. A URL is
+    fetched only over http or https, and only up to ``URL_MAX_BYTES[kind]``.
     """
     uploaded = files_by_slug.get(kind, {}).get(slug)
     if uploaded is not None:
@@ -84,13 +93,28 @@ def _resolve_artifact(
     if not isinstance(spec, dict):
         return None
     if url := spec.get("url"):
-        return fetch_bytes(url)
+        return fetch_bytes(url, max_bytes=URL_MAX_BYTES.get(kind))
     if b64 := spec.get("base64"):
         try:
             return base64.b64decode(b64, validate=False)
         except Exception:
             return None
     return None
+
+
+def _landing_page_url(value) -> str:
+    """Return the manifest's ``source_url`` if it is an http or https URL.
+
+    The value is rendered as the "Paper Page" link of the abstract page, so
+    any other scheme (``javascript:``, ``data:``) is dropped and the paper is
+    stored without a landing page.
+    """
+    if not isinstance(value, str):
+        return ""
+    value = value.strip()
+    if urllib.parse.urlsplit(value).scheme.lower() not in ("http", "https"):
+        return ""
+    return value
 
 
 def _ingest_entry(
@@ -142,7 +166,7 @@ def _ingest_entry(
             abstract=entry["abstract"],
             pdf_data=pdf_data,
             bib_text=bib_text,
-            pages_url=entry.get("source_url") or "",
+            pages_url=_landing_page_url(entry.get("source_url")),
             github_url="",
             local_pdf_dir=current_app.config.get("PDF_LOCAL_DIR") or None,
             gcs_bucket=current_app.config.get("GCS_BUCKET", "parallel-arxiv-pdfs") or None,

@@ -15,19 +15,69 @@ import json
 import logging
 import os
 import sqlite3
+import urllib.parse
 import urllib.request
 
 from browse.services.id_registry import get_or_assign_id
 
 log = logging.getLogger(__name__)
 
+# URL schemes that fetch_bytes downloads from.
+FETCH_SCHEMES = ("http", "https")
 
-def fetch_bytes(url: str, timeout: int = 30) -> bytes | None:
-    """Download *url* into memory. Returns ``None`` on any error."""
+
+def _build_http_opener() -> urllib.request.OpenerDirector:
+    """Return an opener that handles ``http`` and ``https`` and nothing else.
+
+    ``urllib.request.build_opener`` always adds the ``file:``, ``ftp:`` and
+    ``data:`` handlers, so the handlers are added to a bare
+    ``OpenerDirector`` instead. Without a handler for another scheme, a
+    redirect to one ends in an ``HTTPError``. ``HTTPErrorProcessor`` and
+    ``HTTPDefaultErrorHandler`` make a 4xx or 5xx response raise, so that an
+    error page is not returned as the body.
+    """
+    opener = urllib.request.OpenerDirector()
+    for handler in (
+        urllib.request.HTTPHandler,
+        urllib.request.HTTPSHandler,
+        urllib.request.HTTPRedirectHandler,
+        urllib.request.HTTPDefaultErrorHandler,
+        urllib.request.HTTPErrorProcessor,
+    ):
+        opener.add_handler(handler())
+    return opener
+
+
+_HTTP_OPENER = _build_http_opener()
+
+
+def fetch_bytes(
+    url: str, timeout: int = 30, max_bytes: int | None = None
+) -> bytes | None:
+    """Download *url* into memory. Returns ``None`` on any error.
+
+    Only ``http`` and ``https`` URLs are fetched: the URL can come from a
+    submitter, and urllib's default opener would also read local files
+    (``file:``), ``ftp:`` and ``data:`` URLs. With *max_bytes* set, at most
+    ``max_bytes + 1`` bytes are read and a larger body gives ``None``.
+    A body that ends before its announced length gives ``None`` as well.
+    """
     try:
+        scheme = urllib.parse.urlsplit(url).scheme.lower()
+        if scheme not in FETCH_SCHEMES:
+            raise ValueError(f"URL scheme {scheme!r} is not http or https")
         req = urllib.request.Request(url, headers={"User-Agent": "ParallelArxiv/1.0"})
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            return resp.read()
+        with _HTTP_OPENER.open(req, timeout=timeout) as resp:
+            if max_bytes is None:
+                return resp.read()
+            data = resp.read(max_bytes + 1)
+            if len(data) > max_bytes:
+                raise ValueError(f"body is larger than {max_bytes} bytes")
+            # read(n) returns a body that ended before its Content-Length
+            # without complaint; a further read() raises IncompleteRead for
+            # one, and returns nothing for a complete body.
+            resp.read()
+        return data
     except Exception as exc:
         log.warning("fetch_bytes failed for %s: %s", url, exc)
         return None

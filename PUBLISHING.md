@@ -166,7 +166,7 @@ Either field (`pdf`, `bib`) accepts one of:
 
 | Form | Example | When to use |
 |---|---|---|
-| `{"url": "..."}` | `{"url": "https://example.com/paper.pdf"}` | You already host the file on a public or authenticated-via-URL server. Server fetches it (HTTP GET, 30 s timeout). |
+| `{"url": "..."}` | `{"url": "https://example.com/paper.pdf"}` | You already host the file on a public or authenticated-via-URL server. Server fetches it (HTTP GET, 30 s timeout). Only `http://` and `https://` URLs are fetched; any other scheme leaves the artifact unresolved, and so does a PDF above 32 MiB or a `.bib` above 8 MiB. |
 | `{"base64": "..."}` | `{"base64": "JVBERi0xLjQK…"}` | No public host — inline the bytes. Increases payload size ~33%. |
 
 For binary uploads at scale, use `multipart/form-data` instead of JSON: put the manifest in a `manifest` form field and attach each paper's artifacts as file parts named `pdf_<slug>` and `bib_<slug>`.
@@ -330,7 +330,7 @@ Version history is visible on the abstract page.
 | `abstract` | string | yes | Plain text. |
 | `pdf` | object | yes | `{"url": "..."}` or `{"base64": "..."}`. For multipart, omit and use a `pdf_<slug>` file part. |
 | `bib` | object | no | Same shape as `pdf`. |
-| `source_url` | string | no | Free-form link back to your paper's canonical page; stored verbatim. |
+| `source_url` | string | no | Link back to your paper's canonical page, shown as "Paper Page". Must be an `http://` or `https://` URL; any other value is dropped. |
 
 **Response (`200`)**
 ```
