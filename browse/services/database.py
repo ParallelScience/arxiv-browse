@@ -18,7 +18,7 @@ log = logging.getLogger(__name__)
 _DB_PATH: str = ""
 _GCS_DB_URI: str = ""  # e.g. gs://parallel-arxiv-pdfs/papers.db
 
-CURRENT_SCHEMA_VERSION = 2
+CURRENT_SCHEMA_VERSION = 3
 
 SCHEMA_SQL = """
 -- Persistent ID registry: append-only, one row per (org, repo), never deleted.
@@ -110,6 +110,21 @@ CREATE TABLE IF NOT EXISTS external_scraper_state (
     last_processed_date  TEXT NOT NULL,
     last_run_at          TEXT NOT NULL
 );
+
+-- TeX source of a paper version: at most one stored object per (px_id, version),
+-- next to that version's PDF. format is 'tex' (a single TeX file) or 'tar.gz'.
+-- Kept apart from the papers table so that other readers of papers.db see no
+-- change in the columns they select.
+CREATE TABLE IF NOT EXISTS paper_sources (
+    px_id       TEXT NOT NULL,
+    version     INTEGER NOT NULL,
+    format      TEXT NOT NULL,
+    object_url  TEXT NOT NULL,
+    sha256      TEXT NOT NULL,
+    size_bytes  INTEGER NOT NULL,
+    created_at  TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now')),
+    PRIMARY KEY (px_id, version)
+);
 """
 
 
@@ -180,6 +195,11 @@ def _apply_schema(conn: sqlite3.Connection) -> None:
     Schema version is tracked via SQLite's ``PRAGMA user_version``:
         0 → pre-multi-org (single hardcoded ParallelScience org)
         1 → multi-org: id_registry keyed on (org, repo); papers has source_org
+        2 → external_citations and external_scraper_state tables
+        3 → paper_sources table
+
+    Versions 2 and 3 only add tables, which ``SCHEMA_SQL`` creates with
+    ``IF NOT EXISTS``, so a database at any older version gains them here.
     """
     version = conn.execute("PRAGMA user_version").fetchone()[0]
     if version >= CURRENT_SCHEMA_VERSION:

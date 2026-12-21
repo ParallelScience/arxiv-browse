@@ -116,6 +116,19 @@ def _external_cited_by(px_id: str) -> list[dict]:
         return []
 
 
+def _has_source(px_id: str, version: int) -> bool:
+    """Whether a TeX source is stored for this paper version.
+
+    Best-effort like :func:`_external_cited_by`: a failed lookup hides the
+    "TeX Source" link rather than 500 the whole abs page.
+    """
+    from browse.services.papers import get_paper_source
+    try:
+        return get_paper_source(px_id, version) is not None
+    except Exception:
+        return False
+
+
 @blueprint.route("abs/<px_id>")
 def abstract(px_id: str) -> Response:
     """Abstract page for a paper (current version)."""
@@ -127,6 +140,7 @@ def abstract(px_id: str) -> Response:
     external_cited_by = _external_cited_by(px_id)
     return render_template(
         "abs/abs.html", paper=paper, external_cited_by=external_cited_by,
+        has_source=_has_source(px_id, paper["version"]),
     ), status.OK, {}
 
 
@@ -141,6 +155,7 @@ def abstract_version(px_id: str, version: int) -> Response:
     external_cited_by = _external_cited_by(px_id)
     return render_template(
         "abs/abs.html", paper=paper, external_cited_by=external_cited_by,
+        has_source=_has_source(px_id, paper["version"]),
     ), status.OK, {}
 
 
@@ -166,44 +181,8 @@ def pdf_version(px_id: str, version: int) -> Response:
     return _serve_pdf(px_id, version=version)
 
 
-_GCS_HTTPS_PREFIXES = (
-    "https://storage.googleapis.com/",
-    "http://storage.googleapis.com/",
-    "https://storage.cloud.google.com/",
-)
-
-
-def _fetch_pdf_bytes(pdf_url: str) -> bytes:
-    """Fetch the bytes behind a stored ``pdf_url``.
-
-    PDFs are read through the authenticated ``google-cloud-storage`` client
-    rather than the public ``storage.googleapis.com`` URL that ``_store_pdf``
-    records. Anonymous reads of these buckets stopped working on 2026-07-11
-    when org-level Public Access Prevention was enforced: it overrides the
-    bucket's surviving ``allUsers``/``objectViewer`` grant, so every
-    unauthenticated GET became a 403 and this route answered "PDF not
-    available" for every paper. Same trap ``database._download_from_gcs``
-    documents for the papers DB. Non-GCS URLs still go over plain HTTP.
-    """
-    for prefix in _GCS_HTTPS_PREFIXES:
-        if pdf_url.startswith(prefix):
-            rest = pdf_url[len(prefix):]
-            break
-    else:
-        rest = pdf_url[len("gs://"):] if pdf_url.startswith("gs://") else ""
-    if rest:
-        bucket_name, _, blob_path = rest.partition("/")
-        if bucket_name and blob_path:
-            from google.cloud import storage
-            client = storage.Client()
-            return client.bucket(bucket_name).blob(blob_path).download_as_bytes()
-
-    import urllib.request
-    with urllib.request.urlopen(pdf_url, timeout=15) as resp:
-        return resp.read()
-
-
 def _serve_pdf(px_id: str, version: int | None) -> Response:
+    from browse.services.ingest import fetch_stored_bytes
     from browse.services.papers import get_paper_by_id
     paper = get_paper_by_id(px_id, version=version)
     if paper is None:
@@ -211,7 +190,7 @@ def _serve_pdf(px_id: str, version: int | None) -> Response:
     if not paper.get("pdf_url"):
         return "PDF not available", status.NOT_FOUND, {}
     try:
-        pdf_data = _fetch_pdf_bytes(paper["pdf_url"])
+        pdf_data = fetch_stored_bytes(paper["pdf_url"])
     except Exception as exc:
         print(f"[PX] PDF fetch failed for {px_id} ({paper['pdf_url']}): {exc}",
               flush=True)
@@ -219,6 +198,64 @@ def _serve_pdf(px_id: str, version: int | None) -> Response:
     v = paper.get("version", 1)
     return Response(pdf_data, mimetype="application/pdf",
                     headers={"Content-Disposition": f"inline; filename={px_id}v{v}.pdf"})
+
+
+@blueprint.route("src/<px_id>")
+def src(px_id: str) -> Response:
+    """Serve the TeX source of a paper (current version)."""
+    return _serve_src(px_id, version=None)
+
+
+@blueprint.route("src/<px_id>v<int:version>")
+def src_version(px_id: str, version: int) -> Response:
+    """Serve a specific version's TeX source."""
+    return _serve_src(px_id, version=version)
+
+
+@blueprint.route("e-print/<px_id>")
+def eprint(px_id: str) -> Response:
+    """arXiv's name for the source URL; redirects to /src."""
+    return redirect(url_for(".src", px_id=px_id),
+                    code=status.MOVED_PERMANENTLY)
+
+
+@blueprint.route("e-print/<px_id>v<int:version>")
+def eprint_version(px_id: str, version: int) -> Response:
+    """arXiv's name for a version's source URL; redirects to /src."""
+    return redirect(url_for(".src_version", px_id=px_id, version=version),
+                    code=status.MOVED_PERMANENTLY)
+
+
+def _serve_src(px_id: str, version: int | None) -> Response:
+    from browse.services.ingest import fetch_stored_bytes
+    from browse.services.papers import get_paper_by_id, get_paper_source
+    paper = get_paper_by_id(px_id, version=version)
+    if paper is None:
+        return "Paper not found", status.NOT_FOUND, {}
+    v = paper["version"]
+    source = get_paper_source(px_id, v)
+    if source is None:
+        return "Source not available", status.NOT_FOUND, {}
+    try:
+        src_data = fetch_stored_bytes(source["object_url"])
+    except Exception as exc:
+        print(f"[PX] source fetch failed for {px_id}v{v} "
+              f"({source['object_url']}): {exc}", flush=True)
+        return "Source not available", status.NOT_FOUND, {}
+    # The source is submitter-controlled: nosniff keeps a browser from
+    # interpreting a TeX file served as text/plain as HTML. The policy is a
+    # second barrier for a client that renders the body all the same: no
+    # script runs and the document gets an opaque origin.
+    headers = {
+        "X-Content-Type-Options": "nosniff",
+        "Content-Security-Policy": "default-src 'none'; sandbox",
+    }
+    if source["format"] == "tex":
+        headers["Content-Disposition"] = f"inline; filename={px_id}v{v}.tex"
+        return Response(src_data, content_type="text/plain; charset=utf-8",
+                        headers=headers)
+    headers["Content-Disposition"] = f"attachment; filename={px_id}v{v}.tar.gz"
+    return Response(src_data, mimetype="application/gzip", headers=headers)
 
 
 @blueprint.route("archive")

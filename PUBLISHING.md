@@ -150,33 +150,51 @@ Content-Type: application/json
       "abstract": "Understanding the evolution of dark matter halo concentration …",
       "pdf":  {"url": "https://users.flatironinstitute.org/.../paper_v4_final.pdf"},
       "bib":  {"url": "https://users.flatironinstitute.org/.../bibliography.bib"},
+      "src":  {"url": "https://users.flatironinstitute.org/.../paper_v4_final.tar.gz"},
       "source_url": "https://users.flatironinstitute.org/.../Project4/"
     }
   ]
 }
 ```
 
-Required per entry: `slug`, `title`, `authors`, `date` (YYYY-MM-DD), `primary_category`, `abstract`, `pdf` (url **or** base64). `bib`, `secondary_categories`, `time`, and `source_url` are optional.
+Required per entry: `slug`, `title`, `authors`, `date` (YYYY-MM-DD), `primary_category`, `abstract`, `pdf` (url **or** base64). `bib`, `src`, `secondary_categories`, `time`, and `source_url` are optional.
 
 The `slug` becomes the paper's stable key under your org (equivalent to a repo name in Path B). Resubmitting the same slug → same PX ID; content hashing drives version bumps exactly like Path B.
 
 ### Artifact sources
 
-Either field (`pdf`, `bib`) accepts one of:
+Each artifact field (`pdf`, `bib`, `src`) accepts one of:
 
 | Form | Example | When to use |
 |---|---|---|
 | `{"url": "..."}` | `{"url": "https://example.com/paper.pdf"}` | You already host the file on a public or authenticated-via-URL server. Server fetches it (HTTP GET, 30 s timeout). |
 | `{"base64": "..."}` | `{"base64": "JVBERi0xLjQK…"}` | No public host — inline the bytes. Increases payload size ~33%. |
 
-For binary uploads at scale, use `multipart/form-data` instead of JSON: put the manifest in a `manifest` form field and attach each paper's artifacts as file parts named `pdf_<slug>` and `bib_<slug>`.
+For binary uploads at scale, use `multipart/form-data` instead of JSON: put the manifest in a `manifest` form field and attach each paper's artifacts as file parts named `pdf_<slug>`, `bib_<slug>` and `src_<slug>`. An artifact sent as a file part can be left out of the manifest entry or marked with `{"multipart": true}`.
+
+### TeX source
+
+`src` is the paper's TeX source. It is optional and is stored per paper version, next to that version's PDF. Readers get it at `https://papers.parallelscience.org/src/<id>` (current version) and `/src/<id>v<N>` (a specific version); `/e-print/<id>` redirects there. The abstract page links it as **TeX Source**.
+
+Two formats are accepted. The server tells them apart by content, not by file name:
+
+| Format | Content | Served as |
+|---|---|---|
+| Single TeX file | UTF-8 text without NUL bytes | `text/plain`, inline, `<id>v<N>.tex` |
+| Archive | gzip-compressed tar (`.tar.gz`), for sources with figures, a `.bib`, several `.tex` files | `application/gzip`, download, `<id>v<N>.tar.gz` |
+
+A single-file source must be UTF-8 text. A file with bytes that are not valid UTF-8 (a Latin-1 or UTF-16 file, for example) is rejected; convert it to UTF-8, or send it inside an archive, which the server does not open.
+
+A source that is empty, larger than 20 MiB, in neither format, or that could not be fetched or decoded is not stored. This never fails the paper: the entry is ingested as if no `src` had been sent, and its `src` field in the response says why (see below). The whole request, all papers and artifacts together, must stay under Cloud Run's request limit of about 32 MB (base64 adds a third). A request above it is refused as a whole before the server sees it, so no entry is ingested and no per-entry result is returned.
+
+`src` is not the same as `source_url`, which is a link to the paper's landing page.
 
 ### Response
 
 ```json
 {
   "results": [
-    {"slug": "merger-trees-project4", "status": "ok",    "px_id": "2508.00002", "version": 1, "action": "new",       "citations_count": 134},
+    {"slug": "merger-trees-project4", "status": "ok",    "px_id": "2508.00002", "version": 1, "action": "new",       "citations_count": 134, "src": "stored"},
     {"slug": "broken-entry",          "status": "error", "error":  "missing required field(s): abstract"}
   ],
   "summary": {"total": 2, "ok": 1, "failed": 1}
@@ -184,6 +202,19 @@ For binary uploads at scale, use `multipart/form-data` instead of JSON: put the 
 ```
 
 Per-paper errors do **not** fail the whole request. Partial success is the norm for bulk submissions — inspect each entry's `status`.
+
+Every `ok` entry has a `src` field that reports what happened to the TeX source:
+
+| `src` | Meaning |
+|---|---|
+| `"stored"` | The source was stored for the `version` reported in the same entry. |
+| `"kept"` | That version already had a stored source. The one sent was ignored. |
+| `"none"` | No source was sent. |
+| `"rejected: <reason>"` | A source was sent but not accepted (unreadable, empty, too large, neither format, a PDF other than the stored one for an existing version, storage or database failure). The paper itself was ingested. |
+
+For a paper whose content is unchanged (`action: "unchanged"`), a source is stored only if the current version has none yet and the `pdf` sent with it is byte for byte the PDF stored for that version (the server compares SHA-256 digests). The reason is that the PDF of an existing version is never replaced, so the source must come with the same PDF. This is how to add the source of a paper that was published without one: resubmit the same entry, with the same PDF file, and add `src`. With a different PDF, for example a recompiled one, the answer is `"rejected: pdf differs from the stored version"`; if the version has no stored PDF or it cannot be read, the answer is `"rejected: stored pdf could not be compared"`. In both cases nothing is stored. Once a version has a source it is not replaced. To publish a corrected source, or a source for a PDF that is no longer the stored one, change the paper's content so that a new version is created; the new version stores the PDF and the source sent with it.
+
+A response entry without a `src` field comes from a server that does not store sources; treat it as not stored.
 
 ### Curl example
 
@@ -271,7 +302,10 @@ Papers without a `.bib` publish fine; they just don't contribute to the citation
 Content hashing over `{title, authors, date, abstract, primary_category, secondary_categories}` determines whether a push bumps the version:
 
 - Change any of those fields → new version (`v2`, `v3`, …), old PDF kept, `is_current=0` on the old row. PX ID is unchanged.
-- Change only the PDF or only the `.bib` → no version bump. PDF overwrites; bib re-ingests citations.
+- Resubmit with unchanged title, authors, date, abstract and categories → no version bump, and the stored PDF is kept: the content hash does not cover the PDF, so a different PDF in the resubmission is not stored. To replace the PDF, change one of the hashed fields, which creates a new version.
+- Change only the `.bib` → no version bump; citations are re-ingested.
+- Send a TeX source (`src`, Path C) with otherwise unchanged content → no version bump. The source is stored for the current version if that version has none and the PDF sent with it is the stored one; it is ignored if the version already has a source, and rejected if the PDF differs.
+- A new version does not inherit the previous version's TeX source. Send `src` with every version that should have one; `/src/<id>v1` keeps serving the old one.
 - No change → no-op.
 
 Version history is visible on the abstract page.
@@ -292,6 +326,9 @@ Version history is visible on the abstract page.
 
 **API returns 200 but some entries are `status: error`**
 - Read the per-entry `error` field. Most common: missing required field, or the `pdf.url` 404'd. Fix and resubmit — idempotent.
+
+**API returns `status: ok` with `src: "rejected: …"`**
+- The paper was published without its TeX source. Fix what the reason names (the file has to be UTF-8 TeX or a `.tar.gz`, at most 20 MiB, and reachable if given as a URL) and resubmit the same entry with the same PDF file: the source is then attached to the existing version. A reason of `pdf differs from the stored version` means the PDF in the resubmission is not the one stored for that version; send the original PDF, or change the paper's content so that a new version is created with the new PDF and its source.
 
 **Paper skipped, no error**
 - The scraper enforces non-empty title + non-empty abstract. View the rendered HTML (not source) and check the extracted text at those tags.
@@ -330,18 +367,21 @@ Version history is visible on the abstract page.
 | `abstract` | string | yes | Plain text. |
 | `pdf` | object | yes | `{"url": "..."}` or `{"base64": "..."}`. For multipart, omit and use a `pdf_<slug>` file part. |
 | `bib` | object | no | Same shape as `pdf`. |
+| `src` | object | no | TeX source. Same shape as `pdf`; for multipart, a `src_<slug>` file part. A single UTF-8 TeX file or a `.tar.gz` archive, at most 20 MiB. |
 | `source_url` | string | no | Free-form link back to your paper's canonical page; stored verbatim. |
 
 **Response (`200`)**
 ```
 {
   "results": [
-    {"slug": "...", "status": "ok",    "px_id": "...", "version": N, "action": "new|updated|unchanged", "citations_count": N},
+    {"slug": "...", "status": "ok",    "px_id": "...", "version": N, "action": "new|updated|unchanged", "citations_count": N, "src": "stored|kept|none|rejected: <reason>"},
     {"slug": "...", "status": "error", "error":  "..."}
   ],
   "summary": {"total": N, "ok": N, "failed": N}
 }
 ```
+
+`src` is present on every `ok` entry: `stored` (for the reported `version`), `kept` (that version already had a source), `none` (no source sent), or `rejected: <reason>` (source not accepted; the paper is still ingested).
 
 **Error responses**
 - `401` — missing or unknown `Authorization` token
