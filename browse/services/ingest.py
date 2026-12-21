@@ -2,10 +2,16 @@
 a durable DB row (and its citation graph).
 
 Both the GitHub Pages webhook (via ``scraper.upsert_paper``) and the REST
-API ``/api/v1/papers`` handler flow through ``ingest_one()``. Upstream
-callers materialize bytes/text themselves — where those bytes came from
-(a live HTTP fetch, an inline request body, or a GitHub raw URL) is not
-this module's concern.
+API ``/api/v1/papers`` handler flow through ``ingest_one()`` for every paper
+they submit. Upstream callers materialize bytes/text themselves — where
+those bytes came from (a live HTTP fetch, an inline request body, or a
+GitHub raw URL) is not this module's concern.
+
+A source-only entry of the REST API does not go through ``ingest_one()``. It
+submits no paper: it attaches a TeX source to a version that is already
+published. Its handler calls ``find_published_version()``, which only reads,
+and ``attach_source_to_version()``, which writes ``paper_sources`` and no
+other table.
 """
 
 from __future__ import annotations
@@ -18,12 +24,15 @@ import sqlite3
 import urllib.parse
 import urllib.request
 
-from browse.services.id_registry import get_or_assign_id
+from browse.services.id_registry import get_id_for_repo, get_or_assign_id
 
 log = logging.getLogger(__name__)
 
 # URL schemes that fetch_bytes downloads from.
 FETCH_SCHEMES = ("http", "https")
+
+# Largest value of an SQLite INTEGER, a 64-bit signed integer.
+SQLITE_MAX_INTEGER = 2 ** 63 - 1
 
 
 def _build_http_opener() -> urllib.request.OpenerDirector:
@@ -261,23 +270,23 @@ def fetch_stored_bytes(object_url: str) -> bytes:
         return resp.read()
 
 
-def _compare_with_stored_pdf(pdf_data: bytes | None, stored_pdf_url: str | None) -> str:
-    """Tell whether *pdf_data* is the PDF stored at *stored_pdf_url*, by
-    SHA-256 digest of the two.
+def _compare_with_stored_pdf(pdf_sha256: str | None, stored_pdf_url: str | None) -> str:
+    """Tell whether the PDF stored at *stored_pdf_url* has the SHA-256 digest
+    *pdf_sha256* (hexadecimal, in either case).
 
-    Returns an empty string when they are equal and otherwise the reason a
-    source submitted with *pdf_data* is rejected for. A comparison that cannot
-    be made (no PDF passed, no PDF stored for the version, stored PDF
-    unreadable) counts as a rejection.
+    Returns an empty string when it has and otherwise the reason a source
+    submitted for the PDF with that digest is rejected for. A comparison that
+    cannot be made (no digest passed, no PDF stored for the version, stored
+    PDF unreadable) counts as a rejection.
     """
-    if not pdf_data or not stored_pdf_url:
+    if not pdf_sha256 or not stored_pdf_url:
         return "stored pdf could not be compared"
     try:
         stored = fetch_stored_bytes(stored_pdf_url)
     except Exception as exc:
         log.warning("stored PDF %s could not be read: %s", stored_pdf_url, exc)
         return "stored pdf could not be compared"
-    if hashlib.sha256(pdf_data).digest() != hashlib.sha256(stored).digest():
+    if hashlib.sha256(stored).hexdigest() != pdf_sha256.lower():
         return "pdf differs from the stored version"
     return ""
 
@@ -292,7 +301,7 @@ def _attach_source(
     gcs_bucket: str | None = None,
     *,
     require_same_pdf: bool = False,
-    pdf_data: bytes | None = None,
+    pdf_sha256: str | None = None,
     stored_pdf_url: str | None = None,
 ) -> str:
     """Store *src_data* as the source of ``(px_id, version)`` and record it
@@ -303,8 +312,9 @@ def _attach_source(
 
     ``require_same_pdf`` is set for a version that existed before this
     submission. The PDF of an existing version is never replaced, so a source
-    is attached to it only when it comes with that same PDF: *pdf_data* must
-    have the SHA-256 digest of the object at *stored_pdf_url*. The stored PDF
+    is attached to it only when it comes with that same PDF: *pdf_sha256*,
+    the hexadecimal SHA-256 digest of the PDF the source belongs to, must be
+    the digest of the object at *stored_pdf_url*. The stored PDF
     is read only when a source was passed and the version has none yet. For
     a version created by this submission the PDF and the source are stored
     together and nothing is compared.
@@ -324,7 +334,7 @@ def _attach_source(
             return "kept"
 
         if require_same_pdf:
-            reason = _compare_with_stored_pdf(pdf_data, stored_pdf_url)
+            reason = _compare_with_stored_pdf(pdf_sha256, stored_pdf_url)
             if reason:
                 return f"rejected: {reason}"
 
@@ -389,6 +399,71 @@ def _attach_source(
         return "rejected: database error"
     log.info("SOURCE %sv%d (%s, %d bytes)", px_id, version, src_format, len(src_data))
     return "stored"
+
+
+def find_published_version(
+    conn: sqlite3.Connection, org: str, slug: str, version: int | None = None
+) -> tuple[sqlite3.Row | None, str]:
+    """Look up a version of the paper that *org* published under *slug*.
+
+    Returns ``(row, "")`` with the ``px_id``, ``version`` and ``pdf_url`` of
+    version *version*, or of the current version when *version* is ``None``,
+    and ``(None, reason)`` when there is none. Nothing is written: a slug
+    without a PX ID is not given one. The reason for a slug that *org* has not
+    used is the same whether or not another organisation uses it.
+
+    A *version* above ``SQLITE_MAX_INTEGER`` is answered as a version the
+    paper does not have, without a query on ``papers``: no row has such a
+    version, and sqlite3 raises ``OverflowError`` when given the value as a
+    parameter.
+    """
+    px_id = get_id_for_repo(conn, org, slug)
+    if px_id is None:
+        return None, "no paper is published under this slug by this organisation"
+    if version is not None and version > SQLITE_MAX_INTEGER:
+        return None, f"the paper has no version {version}"
+    if version is None:
+        row = conn.execute(
+            "SELECT px_id, version, pdf_url FROM papers "
+            "WHERE px_id = ? AND is_current = 1",
+            (px_id,),
+        ).fetchone()
+        reason = "the paper has no published version"
+    else:
+        row = conn.execute(
+            "SELECT px_id, version, pdf_url FROM papers "
+            "WHERE px_id = ? AND version = ?",
+            (px_id, version),
+        ).fetchone()
+        reason = f"the paper has no version {version}"
+    return (row, "") if row else (None, reason)
+
+
+def attach_source_to_version(
+    conn: sqlite3.Connection,
+    *,
+    px_id: str,
+    version: int,
+    stored_pdf_url: str | None,
+    pdf_sha256: str,
+    src_data: bytes,
+    src_format: str = "",
+    local_dir: str | None = None,
+    gcs_bucket: str | None = None,
+) -> str:
+    """Store *src_data* as the source of an existing version, current or not.
+
+    *pdf_sha256* is the hexadecimal SHA-256 digest of the PDF the source
+    belongs to. The source is stored only if the version has none and the
+    object at *stored_pdf_url* has that digest. ``paper_sources`` is the only
+    table written. Returns the ``src`` outcome of :func:`_attach_source`.
+    """
+    return _attach_source(
+        conn, px_id, version, src_data, src_format,
+        local_dir=local_dir, gcs_bucket=gcs_bucket,
+        require_same_pdf=True, pdf_sha256=pdf_sha256,
+        stored_pdf_url=stored_pdf_url,
+    )
 
 
 def ingest_one(
@@ -461,10 +536,15 @@ def ingest_one(
 
     if existing and existing["content_hash"] == content_hash:
         citations_count = _upsert_citations_if_present(conn, px_id, bib_text)
+        # The digest is used only to compare the stored PDF, which happens
+        # only for a source.
+        pdf_sha256 = (
+            hashlib.sha256(pdf_data).hexdigest() if pdf_data and src_data else None
+        )
         src = _attach_source(
             conn, px_id, existing["version"], src_data, src_format,
             local_dir=local_pdf_dir, gcs_bucket=gcs_bucket,
-            require_same_pdf=True, pdf_data=pdf_data,
+            require_same_pdf=True, pdf_sha256=pdf_sha256,
             stored_pdf_url=existing["pdf_url"],
         )
         return {
