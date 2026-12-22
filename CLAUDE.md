@@ -146,16 +146,23 @@ Deployed to Google Cloud Run with max 1 instance (avoids DB race conditions).
 - **Max instances**: 1 (handles ~500 req/s, sufficient for 1M+ daily page views)
 
 ```bash
-# Plain env vars only — secrets live in Secret Manager and are mounted below.
+# A deploy of new code passes no environment flag: the service keeps the
+# environment variables, the mounted secrets and the instance limit of its
+# previous revision.
 gcloud run deploy arxiv-browse \
   --source . \
   --region us-central1 \
-  --allow-unauthenticated \
-  --port 8080 \
-  --max-instances 1 \
-  --update-env-vars "^@^GCS_DB_URI=gs://parallel-arxiv-pdfs/papers.db@APPROVED_ORGS=ParallelScience,AstroPilot-AI,DenarioVM@STATS_API_REFRESH_URL=https://parallel-science-api-cwoiukrdxq-uc.a.run.app/admin/refresh-db?target=papers" \
   --quiet
 ```
+
+A plain variable is changed on the service, not in the deploy command, and `APPROVED_ORGS` is always given in full: a deploy that names three orgs removes the fourth, whose submissions are then answered 401.
+
+```bash
+gcloud run services update arxiv-browse --region us-central1 \
+  --update-env-vars "^@^APPROVED_ORGS=ParallelScience,AstroPilot-AI,DenarioVM,DenarioFleet"
+```
+
+A first deploy of the service also takes `--allow-unauthenticated --port 8080 --max-instances 1` and the three plain variables below. Submissions of the fleets arrive within a few minutes of each hour's sweep; deploy outside that window, since the database is uploaded whole and an instance that is still finishing a write can overwrite rows written after its download.
 
 The DB is stored in GCS and downloaded to `/tmp` on container cold start via the **authenticated** `google-cloud-storage` client (not the public `storage.googleapis.com/...` URL — that goes through Google's frontend HTTP cache and has burned us once). After webhook writes it's synced back to GCS. The baked-in `papers.db` in the Docker image serves as a fallback if the authenticated GCS download fails.
 
@@ -177,9 +184,9 @@ Non-sensitive configuration is set as plain env vars; secrets are mounted from G
 **Plain env vars** (visible in `gcloud run describe`):
 
 ```bash
-APPROVED_ORGS="ParallelScience,AstroPilot-AI,DenarioVM"   # Comma-separated orgs allowed to submit
-                                                          # (DenarioVM is API-only: no GitHub org, papers
-                                                          #  arrive from denario-vm via POST /api/v1/papers)
+APPROVED_ORGS="ParallelScience,AstroPilot-AI,DenarioVM,DenarioFleet"   # Comma-separated orgs allowed to submit
+                                                          # (DenarioVM and DenarioFleet are API-only: no GitHub
+                                                          #  org, papers arrive via POST /api/v1/papers)
 GCS_DB_URI="gs://parallel-arxiv-pdfs/papers.db"           # GCS path for DB persistence
 STATS_API_REFRESH_URL="https://.../admin/refresh-db?target=papers"  # Push target for stats refresh
 GITHUB_TOKEN="..."                                        # Optional: higher GitHub API rate limits for the scraper
