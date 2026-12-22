@@ -20,7 +20,9 @@ Two content types are supported, pick whichever fits the submitter:
     A ``manifest`` form field holds the JSON manifest. Additional file
     parts named ``pdf_<slug>``, ``bib_<slug>`` and ``src_<slug>`` carry raw
     binary. The ``pdf``/``bib``/``src`` fields in the manifest can be omitted
-    or set to ``{"multipart": true}`` as a hint.
+    or set to ``{"multipart": true}`` as a hint. A part is named by slug
+    only: it serves every entry of the request with that slug and takes
+    precedence over an inline ``url`` or ``base64`` object of the entry.
 
 ``src`` is the paper's TeX source and is optional. Two formats are accepted,
 told apart by content and not by file name: a single TeX file (UTF-8 text)
@@ -37,6 +39,33 @@ with the same PDF.
 The manifest field ``source_url`` is unrelated: it is the paper's landing
 page.
 
+An entry with ``"src_only": true`` is a source-only entry. It attaches a
+source to a version that is already published and cannot create or change a
+paper: it is handled by :func:`_attach_source_entry`, which reads
+``id_registry`` and ``papers`` and writes ``paper_sources`` only. Its fields
+are ``slug``, ``src`` (same forms as above), ``pdf_sha256`` (the SHA-256 of
+the PDF the source belongs to, 64 hexadecimal digits) and optionally
+``version`` (default: the current version); every other field is ignored. The
+source is stored if the version has none and its stored PDF has that digest.
+The ok row has the keys of an ordinary one, with ``action`` ``"unchanged"``
+and ``citations_count`` 0.
+
+Source-only and ordinary entries can be mixed in one request, and several
+entries of a request can have the same slug (sources for two versions of a
+paper, or a new version and the source of an older one). In a JSON request
+each entry carries its own source. In a multipart request a ``src_<slug>``
+part would serve all the entries with its slug, so the server refuses to use
+a ``src_<slug>`` part when more than one entry of the request has that slug
+(:func:`_shared_src_slugs`, computed over the whole manifest before any entry
+is processed). No source is then taken from any of these entries, neither the
+part nor an inline ``src``: a source-only entry is answered with an error row
+(``the part src_<slug> is shared by several entries of the request; send
+these entries in separate requests or as JSON``) and an ordinary entry is
+ingested without a source, its row carrying ``"src": "rejected: the part
+src_<slug> is shared by several entries of the request"``. ``pdf_<slug>`` and
+``bib_<slug>`` parts are not checked this way, and entries that share a slug
+without a ``src_<slug>`` part in the request are not affected.
+
 Per-paper errors do not fail the whole request; the response lists each
 entry's outcome independently and the summary counts ok vs failed.
 """
@@ -48,12 +77,19 @@ import hmac
 import json
 import logging
 import os
+import re
 import urllib.parse
 
 from flask import Blueprint, current_app, jsonify, request
 
 from browse.routes.webhook import org_env_key
-from browse.services.ingest import classify_source, fetch_bytes, ingest_one
+from browse.services.ingest import (
+    attach_source_to_version,
+    classify_source,
+    fetch_bytes,
+    find_published_version,
+    ingest_one,
+)
 
 blueprint = Blueprint("api_papers", __name__, url_prefix="/api/v1")
 log = logging.getLogger(__name__)
@@ -62,6 +98,7 @@ REQUIRED_FIELDS = ("slug", "title", "authors", "date", "primary_category", "abst
 TOKEN_PREFIX = "pxak_"
 ARTIFACT_KINDS = ("pdf", "bib", "src")
 SRC_MAX_BYTES_DEFAULT = 20 * 1024 * 1024
+_SHA256_HEX = re.compile(r"[0-9a-fA-F]{64}")
 
 # Largest artifact fetched from a ``{"url": ...}`` spec, per kind. Cloud Run
 # refuses request bodies above 32 MiB, so a PDF sent inline or as a multipart
@@ -154,6 +191,41 @@ def _resolve_source(
     return data, src_format, ""
 
 
+def _shared_src_slugs(
+    papers: list,
+    files_by_slug: dict[str, dict[str, bytes]],
+) -> frozenset[str]:
+    """Return the slugs whose ``src_<slug>`` part belongs to no single entry.
+
+    A multipart part is named by slug only, so it serves every manifest entry
+    with that slug and takes precedence over the entry's inline ``src``
+    object. When several entries have the slug, at most one of them can be
+    the entry the part was sent for, and a version keeps the first source
+    stored for it. The slugs returned are those that occur in more than one
+    entry of *papers* and have a ``src`` part; no source is taken from an
+    entry with such a slug. Every entry with a string slug is counted,
+    whatever its other fields, so the result does not depend on the order of
+    the entries. A JSON request has no parts and gives an empty set.
+    """
+    src_parts = files_by_slug.get("src", {})
+    seen: set[str] = set()
+    shared: set[str] = set()
+    for entry in papers:
+        slug = entry.get("slug") if isinstance(entry, dict) else None
+        if not isinstance(slug, str) or slug not in src_parts:
+            continue
+        if slug in seen:
+            shared.add(slug)
+        seen.add(slug)
+    return frozenset(shared)
+
+
+def _shared_src_reason(slug: str) -> str:
+    """Why no source is taken from an entry whose slug is in the result of
+    :func:`_shared_src_slugs`."""
+    return f"the part src_{slug} is shared by several entries of the request"
+
+
 def _landing_page_url(value) -> str:
     """Return the manifest's ``source_url`` if it is an http or https URL.
 
@@ -175,8 +247,13 @@ def _ingest_entry(
     entry: dict,
     index: int,
     files_by_slug: dict[str, dict[str, bytes]],
+    shared_src: frozenset[str] = frozenset(),
 ) -> dict:
-    """Validate and ingest one manifest entry. Returns a response row."""
+    """Validate and ingest one manifest entry. Returns a response row.
+
+    For a slug in *shared_src* (see :func:`_shared_src_slugs`) the paper is
+    ingested without a source and the row's ``src`` says why.
+    """
     slug = entry.get("slug") if isinstance(entry, dict) else None
     if not isinstance(slug, str) or not slug:
         return {
@@ -201,9 +278,13 @@ def _ingest_entry(
     bib_raw = _resolve_artifact(entry.get("bib"), slug, "bib", files_by_slug)
     bib_text = bib_raw.decode("utf-8", errors="replace") if bib_raw else None
 
-    src_data, src_format, src_outcome = _resolve_source(
-        entry.get("src"), slug, files_by_slug,
-    )
+    if slug in shared_src:
+        src_data, src_format = None, ""
+        src_outcome = f"rejected: {_shared_src_reason(slug)}"
+    else:
+        src_data, src_format, src_outcome = _resolve_source(
+            entry.get("src"), slug, files_by_slug,
+        )
 
     secondary = entry.get("secondary_categories") or []
     if not isinstance(secondary, list):
@@ -247,6 +328,118 @@ def _ingest_entry(
         "citations_count": result["citations_count"],
         "src": src_outcome or result.get("src", "none"),
     }
+
+
+def _attach_source_entry(
+    conn,
+    org: str,
+    entry: dict,
+    index: int,
+    files_by_slug: dict[str, dict[str, bytes]],
+    shared_src: frozenset[str] = frozenset(),
+) -> dict:
+    """Handle one source-only manifest entry. Returns a response row.
+
+    The entry names a paper by the slug *org* published it under and carries
+    a source and the SHA-256 digest of the PDF the source belongs to. The
+    source is stored for the requested version, or the current one, if that
+    version has no source and its stored PDF has that digest. This path does
+    not call ``ingest_one`` and does not assign a PX ID, so it creates no
+    paper and no version, whatever else the entry contains. For a slug in
+    *shared_src* (see :func:`_shared_src_slugs`) the entry is an error row.
+    """
+    slug = entry.get("slug")
+    if not isinstance(slug, str) or not slug:
+        return {
+            "index": index, "slug": None, "status": "error",
+            "error": "missing or empty 'slug'",
+        }
+
+    def error(message: str) -> dict:
+        return {"slug": slug, "status": "error", "error": message}
+
+    if slug in shared_src:
+        return error(
+            f"{_shared_src_reason(slug)}; "
+            "send these entries in separate requests or as JSON"
+        )
+    src_spec = entry.get("src")
+    if not src_spec and slug not in files_by_slug.get("src", {}):
+        return error("'src' is required when 'src_only' is true")
+    pdf_sha256 = entry.get("pdf_sha256")
+    if not isinstance(pdf_sha256, str) or not _SHA256_HEX.fullmatch(pdf_sha256):
+        return error(
+            "'pdf_sha256' must be the SHA-256 of the PDF as 64 hexadecimal digits"
+        )
+    version = entry.get("version")
+    # bool is a subclass of int, hence the comparison of types.
+    if "version" in entry and (type(version) is not int or version < 1):
+        return error("'version' must be a positive integer")
+
+    try:
+        paper, reason = find_published_version(conn, org, slug, version)
+        if paper is None:
+            return error(reason)
+        src_data, src_format, src_outcome = _resolve_source(
+            src_spec, slug, files_by_slug,
+        )
+        if not src_outcome:
+            src_outcome = attach_source_to_version(
+                conn,
+                px_id=paper["px_id"],
+                version=paper["version"],
+                stored_pdf_url=paper["pdf_url"],
+                pdf_sha256=pdf_sha256,
+                src_data=src_data,
+                src_format=src_format,
+                local_dir=current_app.config.get("PDF_LOCAL_DIR") or None,
+                gcs_bucket=current_app.config.get("GCS_BUCKET", "parallel-arxiv-pdfs") or None,
+            )
+    except Exception as exc:
+        log.exception("attaching a source failed for %s/%s", org, slug)
+        # Same reason as in _ingest_entry: nothing this entry left
+        # uncommitted may be committed by a later entry of the request.
+        conn.rollback()
+        return error(f"attaching the source failed: {exc}")
+
+    return {
+        "slug": slug,
+        "status": "ok",
+        "px_id": paper["px_id"],
+        "version": paper["version"],
+        "action": "unchanged",
+        "citations_count": 0,
+        "src": src_outcome,
+    }
+
+
+def _process_entry(
+    conn,
+    org: str,
+    entry: dict,
+    index: int,
+    files_by_slug: dict[str, dict[str, bytes]],
+    shared_src: frozenset[str] = frozenset(),
+) -> dict:
+    """Send one manifest entry down the source-only path or the ordinary one.
+
+    ``"src_only": true`` selects the source-only path; ``false`` or no such
+    key selects the ordinary one. Any other value is an error, so that an
+    entry meant to be source-only is never ingested as a paper.
+    """
+    src_only = entry.get("src_only", False) if isinstance(entry, dict) else False
+    if src_only is True:
+        return _attach_source_entry(
+            conn, org, entry, index, files_by_slug, shared_src,
+        )
+    if src_only is not False:
+        slug = entry.get("slug")
+        # As for a missing slug, a row without one carries the entry's index.
+        row = {"slug": slug} if isinstance(slug, str) and slug else {
+            "index": index, "slug": None,
+        }
+        return {**row, "status": "error", "error": "'src_only' must be true or false"}
+    return _ingest_entry(conn, org, entry, index, files_by_slug, shared_src)
 
 
 @blueprint.route("/papers", methods=["POST"])
@@ -293,8 +486,10 @@ def submit_papers():
     from browse.services.database import get_db, sync_to_gcs
 
     conn = get_db()
+    # Computed over the whole manifest before any entry is processed.
+    shared_src = _shared_src_slugs(papers, files_by_slug)
     results = [
-        _ingest_entry(conn, org, entry, idx, files_by_slug)
+        _process_entry(conn, org, entry, idx, files_by_slug, shared_src)
         for idx, entry in enumerate(papers)
     ]
 
@@ -307,8 +502,9 @@ def submit_papers():
         r["status"] == "ok" and r.get("citations_count", 0) > 0
         for r in results
     )
-    # A source attached to an unchanged paper writes a paper_sources row
-    # without changing the action, so it has to trigger the upload itself.
+    # A source attached to an unchanged paper, or by a source-only entry,
+    # writes a paper_sources row under the action "unchanged", so it has to
+    # trigger the upload itself.
     src_stored = any(
         r["status"] == "ok" and r.get("src") == "stored"
         for r in results
