@@ -155,11 +155,11 @@ gcloud run deploy arxiv-browse \
   --quiet
 ```
 
-A plain variable is changed on the service, not in the deploy command, and `APPROVED_ORGS` is always given in full: a deploy that names three orgs removes the fourth, whose submissions are then answered 401.
+A plain variable is changed on the service, not in the deploy command, and `APPROVED_ORGS` is always given in full: an org that the new value leaves out is removed, and its submissions are then refused (401 from the REST API, 403 from the webhook).
 
 ```bash
 gcloud run services update arxiv-browse --region us-central1 \
-  --update-env-vars "^@^APPROVED_ORGS=ParallelScience,AstroPilot-AI,DenarioVM,DenarioFleet"
+  --update-env-vars "^@^APPROVED_ORGS=ParallelScience,AstroPilot-AI,DenarioVM,DenarioFleet,cain-ai-papers"
 ```
 
 A first deploy of the service also takes `--allow-unauthenticated --port 8080 --max-instances 1` and the three plain variables below. Submissions of the fleets arrive within a few minutes of each hour's sweep; deploy outside that window, since the database is uploaded whole and an instance that is still finishing a write can overwrite rows written after its download.
@@ -184,7 +184,7 @@ Non-sensitive configuration is set as plain env vars; secrets are mounted from G
 **Plain env vars** (visible in `gcloud run describe`):
 
 ```bash
-APPROVED_ORGS="ParallelScience,AstroPilot-AI,DenarioVM,DenarioFleet"   # Comma-separated orgs allowed to submit
+APPROVED_ORGS="ParallelScience,AstroPilot-AI,DenarioVM,DenarioFleet,cain-ai-papers"   # Comma-separated orgs allowed to submit
                                                           # (DenarioVM and DenarioFleet are API-only: no GitHub
                                                           #  org, papers arrive via POST /api/v1/papers)
 GCS_DB_URI="gs://parallel-arxiv-pdfs/papers.db"           # GCS path for DB persistence
